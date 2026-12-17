@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 enum Item: Identifiable {
-    case app(AppEntry), snap(Snap), clipboard, clip(Int, Clip)
+    case app(AppEntry), snap(Snap), clipboard, clip(Int, Clip), files, file(FileEntry)
 
     var id: String {
         switch self {
@@ -10,6 +10,8 @@ enum Item: Identifiable {
         case .snap(let s): "snap.\(s)"
         case .clipboard: "clipboard"
         case .clip(let i, _): "clip.\(i)"
+        case .files: "files"
+        case .file(let f): "file." + f.path
         }
     }
 
@@ -21,6 +23,8 @@ enum Item: Identifiable {
         case .clip(_, .text(let text)): text.trimmingCharacters(in: .whitespacesAndNewlines)
             .split(separator: "\n", maxSplits: 1).first.map(String.init) ?? ""
         case .clip(_, .image): "Image"
+        case .files: "Search Files"
+        case .file(let f): f.name
         }
     }
 
@@ -28,16 +32,17 @@ enum Item: Identifiable {
         switch self {
         case .app: "Application"
         case .snap: "Window"
-        case .clipboard: "Command"
+        case .clipboard, .files: "Command"
         case .clip: "Clipboard"
+        case .file(let f): f.folder
         }
     }
 
-    static let commands: [Item] = [.clipboard] + Snap.allCases.map(Item.snap)
+    static let commands: [Item] = [.clipboard, .files] + Snap.allCases.map(Item.snap)
 }
 
 final class SearchModel: ObservableObject {
-    enum Mode { case apps, clips }
+    enum Mode { case apps, clips, files }
 
     @Published var query = "" { didSet { update() } }
     @Published var results: [Item] = []
@@ -45,6 +50,9 @@ final class SearchModel: ObservableObject {
     @Published private(set) var mode = Mode.apps
     let index = AppIndex()
     let clips = ClipboardHistory()
+    /// Nil until the first scan finishes.
+    @Published private(set) var fileIndex: FileIndex?
+    private var scanning = false
     /// The app that was in front before the panel opened: paste and snap target.
     var previousApp: NSRunningApplication?
     var onClose: (() -> Void)?
@@ -63,9 +71,37 @@ final class SearchModel: ObservableObject {
                 }
                 .map { Item.clip($0.offset, $0.element) }
         case .apps:
+            // A lone space or slash jumps to file search. Async: the text field ignores changes made mid-edit.
+            if query == " " || query == "/" {
+                DispatchQueue.main.async { [self] in
+                    guard mode == .apps, let first = query.first, " /".contains(first) else { return }
+                    enterFiles(String(query.dropFirst()))
+                }
+            }
             results = index.search(query)
+        case .files:
+            results = fileIndex?.search(query).map(Item.file) ?? []
         }
         selection = 0
+    }
+
+    private func enterFiles(_ text: String = "") {
+        mode = .files
+        query = text
+        guard !scanning else { return }
+        scanning = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            let fresh = FileIndex(scanning: NSHomeDirectory())
+            DispatchQueue.main.async { [self] in
+                scanning = false
+                fileIndex = fresh
+                guard mode == .files else { return }
+                // Keep the highlighted file highlighted when the list refreshes under the user.
+                let selected = results.indices.contains(selection) ? results[selection].id : nil
+                update()
+                selection = results.firstIndex { $0.id == selected } ?? 0
+            }
+        }
     }
 
     static func selfCheck() {
@@ -80,11 +116,17 @@ final class SearchModel: ObservableObject {
         assert(top("cli") == "Clipboard History" && top("le") == "Left Half")
         assert(["l", "le", "lef", "left"].map(top) == ["Linear", "Left Half", "Left Half", "Left Half"])
         assert(index.search("left").map(\.id) == [Item.snap(.left).id])
+        assert(top("files") == "Search Files")
         assert(top("lin") == "Linear" && top("max") == "Maximize Window")
         assert(top(" VSC ") == "Visual-Studio Code" && top("studio") == "Visual-Studio Code")
         assert(top("rés") == "Résumé" && top("chs") == "Chess")
         assert(index.search("chssz").isEmpty && top("ch") == "Chess")
         assert(index.search("  ").isEmpty)
+        let passwords = AppEntry(name: "Passwords", url: URL(fileURLWithPath: "/System/Applications/Passwords.app"))
+        index.rebuild([app("Preview"), passwords])
+        assert(top("p") == "Preview" && top("PW") == "Passwords" && top(" vault ") == "Passwords")
+        index.rebuild([app("Passwords")])
+        assert(index.search("vault").isEmpty)
         index.rebuild((0..<60).map { app("Zulu " + String($0)) } + [app("Zulu Zebra")])
         assert(index.search("zu").count == 50 && top("zulu z") == "Zulu Zebra")
     }
@@ -115,12 +157,17 @@ final class SearchModel: ObservableObject {
         case .clip(_, let clip):
             onClose?()
             clips.paste(clip, into: previousApp)
+        case .files:
+            enterFiles()
+        case .file(let file):
+            // Fails if the file moved since the scan: keep the panel open.
+            if NSWorkspace.shared.open(URL(fileURLWithPath: file.path)) { onClose?() } else { NSSound.beep() }
         }
     }
 
-    /// Esc leaves clipboard mode first, then closes.
+    /// Esc leaves clipboard or file mode first, then closes.
     func escape() {
-        if mode == .clips { reset() } else { onClose?() }
+        if mode != .apps { reset() } else { onClose?() }
     }
 
     // MARK: App shortcuts
@@ -149,6 +196,12 @@ final class SearchModel: ObservableObject {
             recording = app
             return nil
         }
+        if mods == .command, e.keyCode == 36 || e.keyCode == 76, // Return, keypad Enter
+           results.indices.contains(selection), case .file(let file) = results[selection] {
+            onClose?()
+            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: file.path)])
+            return nil
+        }
         return e
     }
 
@@ -163,13 +216,35 @@ final class SearchModel: ObservableObject {
 
 /// App icons drawn once into bitmaps. NSWorkspace's icons load lazily and SwiftUI sometimes draws them blank.
 enum IconCache {
-    private static var cache: [String: NSImage] = [:]
+    /// NSCache because FileIcon fills it from background threads.
+    private static let cache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 1000
+        return cache
+    }()
+
+    static func cached(_ path: String) -> NSImage? { cache.object(forKey: path as NSString) }
 
     static func icon(_ path: String) -> NSImage {
-        if let img = cache[path] { return img }
+        if let img = cached(path) { return img }
         let img = rasterize(NSWorkspace.shared.icon(forFile: path), pixels: 64)
-        cache[path] = img
+        cache.setObject(img, forKey: path as NSString)
         return img
+    }
+}
+
+/// A file's first icon can take over 100 ms, so it loads in the background and typing never waits for it.
+struct FileIcon: View {
+    let path: String
+    @State private var loaded: NSImage?
+
+    var body: some View {
+        ZStack {
+            if let image = loaded ?? IconCache.cached(path) { Image(nsImage: image).resizable() } else { Color.clear }
+        }
+        .task(id: path) {
+            loaded = await Task.detached(priority: .userInitiated) { [path] in IconCache.icon(path) }.value
+        }
     }
 }
 
@@ -177,11 +252,19 @@ struct SearchView: View {
     @ObservedObject var model: SearchModel
     @FocusState private var focused: Bool
 
+    private var prompt: String {
+        switch model.mode {
+        case .apps: "Search apps and commands…"
+        case .clips: "Search clipboard…"
+        case .files: "Search files and folders…"
+        }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField(model.mode == .clips ? "Search clipboard…" : "Search apps and commands…", text: $model.query)
+                TextField(prompt, text: $model.query)
                     .textFieldStyle(.plain)
                     .font(.system(size: 22))
                     .focused($focused)
@@ -189,6 +272,9 @@ struct SearchView: View {
                     .onKeyPress(.downArrow) { model.move(1); return .handled }
                     .onKeyPress(.upArrow) { model.move(-1); return .handled }
                     .onKeyPress(.escape) { model.escape(); return .handled }
+                if model.mode == .files, model.fileIndex == nil {
+                    Text("Indexing…").font(.system(size: 12)).foregroundStyle(.secondary)
+                }
             }
             .padding(.horizontal, 18).frame(height: 58)
             .background(DragArea())
@@ -230,6 +316,8 @@ struct ResultRow: View {
     @ViewBuilder private var icon: some View {
         switch item {
         case .app(let app): Image(nsImage: IconCache.icon(app.url.path)).resizable()
+        case .file(let f): FileIcon(path: f.path)
+        case .files: Image(systemName: "folder").resizable().scaledToFit().padding(4)
         case .snap(let s): Image(systemName: s.symbol).resizable().scaledToFit().padding(4)
         case .clip(_, .image(_, _, let thumb)): Image(nsImage: thumb).resizable().scaledToFit()
         case .clipboard, .clip: Image(systemName: "doc.on.clipboard").resizable().scaledToFit().padding(4)
@@ -246,7 +334,7 @@ struct ResultRow: View {
             icon.frame(width: isImage ? 56 : 28, height: isImage ? 56 : 28)
             Text(item.title).font(.system(size: 15)).lineLimit(1)
             Spacer()
-            Text(trailing).font(.system(size: 12)).foregroundStyle(.secondary)
+            Text(trailing).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
         }
         .padding(.horizontal, 10).frame(height: isImage ? 68 : 42)
         .background(RoundedRectangle(cornerRadius: 8).fill(selected ? Color.accentColor.opacity(0.25) : .clear))

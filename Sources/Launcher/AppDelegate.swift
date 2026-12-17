@@ -27,6 +27,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ClipboardHistory.selfCheck()
         Shortcut.selfCheck()
         SearchModel.selfCheck()
+        FileIndex.selfCheck()
         #endif
 
         model.index.reload()

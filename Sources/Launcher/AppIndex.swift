@@ -8,6 +8,8 @@ struct AppEntry: Identifiable, Hashable {
 
 /// Scans the usual app folders. Fast enough to run on every launch (a few ms).
 final class AppIndex {
+    private static let passwordsURL = URL(fileURLWithPath: "/System/Applications/Passwords.app")
+    private var passwords: AppEntry?
     private var entries: [Entry] = []
     private var previous: [Character] = []
     private var matches: [Int] = []
@@ -27,6 +29,9 @@ final class AppIndex {
         for root in roots {
             guard let items = try? fm.contentsOfDirectory(atPath: root) else { continue }
             for item in items where item.hasSuffix(".app") {
+                // Only the system app can supply the vault shortcuts.
+                if item == "Passwords.app", root != "/System/Applications",
+                   fm.fileExists(atPath: Self.passwordsURL.path) { continue }
                 let name = String(item.dropLast(4))
                 guard seen.insert(name.lowercased()).inserted else { continue }
                 let url = URL(fileURLWithPath: root).appendingPathComponent(item)
@@ -42,6 +47,7 @@ final class AppIndex {
     }
 
     func rebuild(_ apps: [AppEntry]) {
+        passwords = apps.first { $0.url.path == Self.passwordsURL.path }
         // Stable score sorting preserves this tie order across keystrokes.
         entries = (apps.map(Item.app) + Item.commands).map(Entry.init).sorted {
             if $0.name.count != $1.name.count { return $0.name.count < $1.name.count }
@@ -52,7 +58,11 @@ final class AppIndex {
     }
 
     func search(_ query: String) -> [Item] {
-        let q = Array(query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let passwords, term == "pw" || (term.hasPrefix("vau") && "vault".hasPrefix(term)) {
+            return [.app(passwords)]
+        }
+        let q = Array(term)
         guard !q.isEmpty else { return [] }
         // Every match is a subsequence. Keep even matches below the display limit.
         let candidates = !previous.isEmpty && q.starts(with: previous) ? matches : Array(entries.indices)

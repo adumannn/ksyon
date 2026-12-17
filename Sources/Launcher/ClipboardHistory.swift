@@ -34,6 +34,7 @@ final class ClipboardHistory {
         let pb = NSPasteboard.general
         guard pb.changeCount != lastChange else { return }
         lastChange = pb.changeCount
+        guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier != "com.apple.Passwords" else { return }
         guard let types = pb.types, !types.contains(where: { Self.skipTypes.contains($0.rawValue) }) else { return }
         // Text first: Finder file copies also carry an icon image, and the name is what you want back.
         if let s = pb.string(forType: .string) {
